@@ -1,0 +1,4 @@
+sweep,slope,intercept_nm,eta_motor_drives_output,eta_output_drives_motor,slope_rising,slope_falling,slope_ratio_rise_over_fall
+rising,1.5661665000000002,-0.2564878999999997,,,,,
+falling,1.2913230000000002,-0.009940799999999986,,,,,
+efficiency,,,1.5661665000000002,0.7743995886389384,1.5661665000000002,1.2913230000000002,1.212838693340086

@@ -32,6 +32,9 @@ MOTOR_ID = 1
 # Continuous drag sweep: use RMS cap, not the 9.8 peak.
 MAX_TORQUE_NM = 3.4
 GEAR_RATIO = 6.0
+# Burn-in restores kit max_velocity=10; raise it again for this sweep.
+MAX_VELOCITY_REV_S = 50.0
+COMMAND_TIMEOUT_S = 1.0
 
 # Same motor shaft speeds as §3.1, expressed at the output.
 MOTOR_SPEEDS_REV_S = [0.5, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0]
@@ -40,6 +43,8 @@ HOLD_S = 3.0
 SETTLE_S = 1.0
 SAMPLE_DT_S = 0.01
 ACCEL_LIMIT = 5.0
+# Abort a hold if |v| stays below this fraction of |cmd| after settle.
+MIN_SPEED_FRAC = 0.25
 
 HERE = Path(__file__).resolve().parent
 DATA_DIR = HERE / "lab3_data"
@@ -55,21 +60,21 @@ PLOT_PNG = PLOTS_DIR / "section5_1_drag.png"
 BASELINE_SUMMARY = DATA_DIR / "section3_1_drag_summary.csv"
 
 
-def ensure_gear_ratio():
-    cfg_path = DATA_DIR / "section5_1_ratio.cfg"
-    cfg_path.write_text(
-        "\n".join([
-            f"conf set motor_position.rotor_to_output_ratio {1.0 / GEAR_RATIO:.8f}",
-            "conf set servo.default_timeout_s 0.1",
-            "conf set servo.default_accel_limit nan",
-            "conf set servo.default_velocity_limit nan",
-            "conf set servopos.position_min nan",
-            "conf set servopos.position_max nan",
-            "",
-        ]),
-        encoding="utf-8",
-    )
-    print(f"Ensuring gear ratio via {cfg_path.name}...")
+def release_transport():
+    try:
+        import moteus.transport_factory as tf
+        if tf.GLOBAL_TRANSPORT is not None:
+            tf.GLOBAL_TRANSPORT.close()
+            tf.GLOBAL_TRANSPORT = None
+    except Exception as exc:
+        print(f"(transport release: {exc})")
+
+
+def write_config(lines: list[str], label: str):
+    release_transport()
+    cfg_path = DATA_DIR / f"section5_1_{label}.cfg"
+    cfg_path.write_text("\n".join(lines + [""]), encoding="utf-8")
+    print(f"Writing {cfg_path.name}...")
     try:
         result = subprocess.run(
             [
@@ -85,8 +90,44 @@ def ensure_gear_ratio():
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError("moteus_tool hung. Close tview and retry.") from exc
     if result.returncode != 0:
-        raise RuntimeError("moteus_tool --write-config failed. Close tview and retry.")
-    print(f"Ratio = 1/{GEAR_RATIO:.0f} (output units).")
+        err = (result.stderr or result.stdout or "").strip()
+        raise RuntimeError(
+            "moteus_tool --write-config failed. Close tview and retry.\n" + err
+        )
+
+
+def setup_drag_sweep():
+    """Gear ratio + raise max_velocity / timeout (same idea as §3.1 / burn-in)."""
+    write_config(
+        [
+            f"conf set motor_position.rotor_to_output_ratio {1.0 / GEAR_RATIO:.8f}",
+            f"conf set servo.default_timeout_s {COMMAND_TIMEOUT_S}",
+            "conf set servo.default_accel_limit nan",
+            "conf set servo.default_velocity_limit nan",
+            "conf set servopos.position_min nan",
+            "conf set servopos.position_max nan",
+            "conf set servo.max_position_slip nan",
+            f"conf set servo.max_velocity {MAX_VELOCITY_REV_S}",
+            "conf set servo.max_velocity_derate 2",
+        ],
+        "velocity_setup",
+    )
+    print(
+        f"Ratio = 1/{GEAR_RATIO:.0f} (output units); "
+        f"max_velocity={MAX_VELOCITY_REV_S}, timeout={COMMAND_TIMEOUT_S}s."
+    )
+
+
+def restore_kit_limits():
+    write_config(
+        [
+            "conf set servo.max_velocity 10",
+            "conf set servo.max_velocity_derate 2",
+            "conf set servo.default_timeout_s 0.1",
+        ],
+        "restore_limits",
+    )
+    print("Restored max_velocity=10, timeout=0.1s (RAM).")
 
 
 async def hold_velocity(controller, velocity_rev_s, duration_s, phase):
@@ -103,21 +144,37 @@ async def hold_velocity(controller, velocity_rev_s, duration_s, phase):
             maximum_torque=MAX_TORQUE_NM,
             query=True,
         )
-        fault = result.values.get(moteus.Register.FAULT, 0)
-        if fault:
+        mode = result.values.get(moteus.Register.MODE, None)
+        fault = result.values.get(moteus.Register.FAULT, 0) or 0
+        # Hard faults are < 96; 96+ are "limiting" flags while still in position mode.
+        if mode == 1 or (fault and fault < 96):
             raise RuntimeError(
-                f"Fault {fault} during '{phase}' at t={elapsed:.2f}s."
+                f"Fault {fault} (mode={mode}) during '{phase}' at t={elapsed:.2f}s."
             )
         rows.append({
             "phase": phase,
             "cmd_velocity_rev_s": velocity_rev_s,
             "time_s": elapsed,
+            "mode": mode,
+            "fault": fault,
             "position_rev": result.values[moteus.Register.POSITION],
             "velocity_rev_s": result.values[moteus.Register.VELOCITY],
             "torque_nm": result.values[moteus.Register.TORQUE],
         })
         await asyncio.sleep(SAMPLE_DT_S)
-    return pd.DataFrame(rows)
+
+    df = pd.DataFrame(rows)
+    steady = df[df["time_s"] >= SETTLE_S]
+    if steady.empty:
+        steady = df
+    mean_v = float(steady["velocity_rev_s"].mean())
+    if abs(velocity_rev_s) > 1e-6 and abs(mean_v) < MIN_SPEED_FRAC * abs(velocity_rev_s):
+        raise RuntimeError(
+            f"Motor not tracking '{phase}': cmd={velocity_rev_s:+.4f} rev/s but "
+            f"measured≈{mean_v:+.4f} rev/s after settle. "
+            "Check for a jam, max_velocity, or encoder; then re-run."
+        )
+    return df
 
 
 def summarize_holds(raw: pd.DataFrame) -> pd.DataFrame:
@@ -262,7 +319,7 @@ def plot_and_report(summary: pd.DataFrame, fit: dict, show: bool):
 
 
 async def run_capture():
-    ensure_gear_ratio()
+    setup_drag_sweep()
     controller = moteus.Controller(id=MOTOR_ID)
     all_rows = []
     speeds = []
@@ -288,6 +345,11 @@ async def run_capture():
     finally:
         await controller.set_stop()
         print("Motor stopped.")
+        release_transport()
+        try:
+            restore_kit_limits()
+        except Exception as exc:
+            print(f"(restore limits failed: {exc})")
         if all_rows:
             raw = pd.concat(all_rows, ignore_index=True)
             raw.to_csv(RAW_CSV, index=False)

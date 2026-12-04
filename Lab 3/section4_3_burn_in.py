@@ -32,7 +32,7 @@ MOTOR_ID = 1
 # Continuous motion: use RMS cap, not the 9.8 peak.
 MAX_TORQUE_NM = 3.4
 # Higher output speed for a while to work the stage in (lab aim is ~1 rev/s).
-VELOCITY_REV_S = 3.0  # output → ~18 rev/s rotor at 6:1
+VELOCITY_REV_S = 1  # output → ~18 rev/s rotor at 6:1
 HALF_CYCLE_S = 30.0   # hold each direction before reversing
 ACCEL_LIMIT = 10.0
 SAMPLE_DT_S = 0.01
